@@ -198,12 +198,12 @@ if __name__ == '__main__':
 
     # Logger init
     if args.log:
-        logger = RainbowLogger("/home/austin/repos/AdaptSplit/evals/stats/logs").logger
+        logger = RainbowLogger("/home/austin/repos/AdaptSplit/evaluation/stats/logs").logger
     else:
         logger = RainbowLogger().logger
     # Json Helper init
     if args.json:
-        json_helper = JsonHelper(dir_path="/home/austin/repos/AdaptSplit/evals/stats/jsons")
+        json_helper = JsonHelper(dir_path="/home/austin/repos/AdaptSplit/evaluation/stats/jsons")
     # Devices for Deployment
     deployments = eval(args.deployments)
 

@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 import copy
+import time
 from typing import List, Callable, Tuple
 from tqdm import tqdm
 
@@ -111,6 +112,7 @@ class PrefillStageFCFSScheduler(PrefillStageScheduler):
         self.sched_config = sched_config
         # If the current batch is full, the requests will be put into the waiting queue.
         self.waiting_queue: List[Request] = []
+        self.dopd_short_dispatched = False
         self.parallel_config = copy.deepcopy(parallel_config)
         self.extra_configs = copy.deepcopy(extra_configs)
         self.block_manager = block_manager
@@ -185,6 +187,8 @@ class PrefillStageFCFSScheduler(PrefillStageScheduler):
         """
         Add a request to the scheduler.
         """
+        if "dopd" in request.routing:
+            request.routing["prefill_enqueued"] = time.time()
         self.waiting_queue.append(request)
 
     def abort_request(self, request_id: int) -> None:
@@ -243,6 +247,9 @@ class PrefillStageFCFSScheduler(PrefillStageScheduler):
                 <= self.block_manager.max_num_gpu_blocks
             )
     
+        if self.waiting_queue and "dopd" in self.waiting_queue[0].routing:
+            return self._dopd_batch(_check_add_to_cur_batch)
+
         while len(self.waiting_queue) > 0:
             request = self.waiting_queue[0]
             if _check_add_to_cur_batch(request):
@@ -252,6 +259,57 @@ class PrefillStageFCFSScheduler(PrefillStageScheduler):
                 break
 
         return self.batch_queues[self.cur_index]
+
+    def _dopd_batch(self, can_add):
+        batch = self.batch_queues[self.cur_index]
+        # Give the oldest long prompt the next slot after a ready short batch.
+        if self.dopd_short_dispatched:
+            long_index = next((i for i, r in enumerate(self.waiting_queue)
+                               if r.routing.get("dopd", {}).get("kind") == "long"), None)
+            if long_index is not None and can_add(self.waiting_queue[long_index]):
+                self.waiting_queue.insert(0, self.waiting_queue.pop(long_index))
+        first = self.waiting_queue[0]
+        config = first.routing["dopd"]
+        budget = config["budget"]
+        oldest = first.routing["prefill_enqueued"]
+        total = 0
+        admitted = []
+        reason = "queue_empty"
+        while self.waiting_queue:
+            req = self.waiting_queue[0]
+            if "dopd" not in req.routing:
+                reason = "explicit_route"
+                break
+            n = req.get_input_len()
+            long_prompt = req.routing["dopd"]["kind"] == "long" or n >= budget
+            if admitted and long_prompt:
+                reason = "next_long"
+                break
+            if admitted and total + n > budget:
+                reason = "next_exceeds_budget"
+                break
+            if not can_add(req):
+                reason = "engine_capacity"
+                break
+            admitted.append(self.waiting_queue.pop(0))
+            batch.add_request(req)
+            total += n
+            if long_prompt:
+                reason = "long_single"
+                break
+            if total == budget:
+                reason = "budget"
+                break
+            if (time.time() - oldest) * 1000 >= config["max_wait_ms"]:
+                reason = "deadline"
+                break
+        if admitted:
+            self.dopd_short_dispatched = bool(self.waiting_queue) and reason != "long_single"
+        for req in admitted:
+            req.routing["batch_reason"] = reason
+            req.routing["batch_budget"] = budget
+            req.routing["oldest_wait_ms"] = (time.time() - oldest) * 1000
+        return batch
 
     def on_finish_requests(self, batch: BatchedRequests) -> List[Request]:
         # for request in batch.requests:
@@ -312,4 +370,3 @@ def get_prefill_stage_scheduler(
         return PrefillStageFCFSScheduler(sched_config, parallel_config, block_manager, extra_configs)
     else:
         raise NotImplementedError(f"Unknown prefill scheduler policy {sched_config.policy}")
-    

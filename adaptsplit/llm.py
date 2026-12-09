@@ -1,4 +1,6 @@
 import time
+import json
+from pathlib import Path
 from typing import List, Union, Optional, Dict, Any, AsyncGenerator
 
 import asyncio
@@ -222,7 +224,9 @@ class AsyncLLM:
                 records_dir=args.records_dir,
                 pptimer_url=args.pptimer_url,
                 prebenchmark=args.prebenchmark,
-                auto_batchsize=args.auto_batchsize
+                auto_batchsize=args.auto_batchsize,
+                baseline_config=json.loads(Path(args.baseline_config).read_text()) if args.baseline_config else {},
+                agent_outputs_dir=args.agent_outputs_dir
             )
         )
 
@@ -233,6 +237,7 @@ class AsyncLLM:
         """
         event_loop_task = asyncio.create_task(self.engine.start_all_event_loops())
         await self.engine.warmup()
+        self.ready = True
         await event_loop_task
         
     async def generate(

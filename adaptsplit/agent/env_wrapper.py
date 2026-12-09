@@ -404,17 +404,24 @@ class AdaptsplitSchedulingEnv():
             request_rate=self.config.request_rates[self._epoch_count % num_rates]
         )
         print(f"[Env] Started epoch {self._epoch_count} with request_rate {self.config.request_rates[self._epoch_count % num_rates]}")
-        self._start_time = time.time()
+        self._start_time = time.monotonic()
 
         self._current_request = self._episode_requests[0]
         self.client.reset()
-        self._last_profile = self.client.profile()
-        state = self._compose_state(self._current_request, self._last_profile)
+        state = self._arrival_state()
         info = {
             "request_id": self._current_request.request_id,
             "action_names": list(self.action_names),
         }
         return state, info
+
+    def _arrival_state(self) -> np.ndarray:
+        remaining = self._start_time + self._intervals[self._current_idx] - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        self._start_time = time.monotonic()
+        self._last_profile = self.client.profile()
+        return self._compose_state(self._current_request, self._last_profile)
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         if self._current_request is None:
@@ -422,18 +429,11 @@ class AdaptsplitSchedulingEnv():
         if action < 0 or action >= len(self.action_names):
             raise ValueError(f"[Env] Invalid action={action}; expected one of [0, {len(self.action_names) - 1}].")
 
-        while time.time() - self._start_time < self._intervals[self._step_count]:
-            time.sleep(self.config.dispatch_settle_seconds)
-        self._start_time = time.time()
-
         strategy = self.action_names[int(action)]
         current_request = self._current_request
         future = self._dispatch_generate(current_request, strategy)
         self._pending_futures.append((current_request, strategy, future))
         self._step_count += 1
-
-        # if self.config.dispatch_settle_seconds > 0:
-        #     time.sleep(self.config.dispatch_settle_seconds)
 
         done = self._step_count >= self.config.num_episode_requests
         truncated = False
@@ -454,11 +454,7 @@ class AdaptsplitSchedulingEnv():
 
         self._current_idx += 1
         self._current_request = self._episode_requests[self._current_idx]
-        self._last_profile = self.client.profile()
-        next_state = self._compose_state(
-            self._current_request,
-            self._last_profile
-        )
+        next_state = self._arrival_state()
         info = {
             "request_id": current_request.request_id,
             "selected_strategy": strategy,
@@ -490,12 +486,12 @@ class AdaptsplitSchedulingEnv():
         elif process_name == "gamma":
             shape = 1 / (cv * cv)
             scale = cv * cv / request_rate
-            intervals = np.random.gamma(shape, scale, size=interval_lens).tolist()
+            intervals = self.np_rng.gamma(shape, scale, size=interval_lens).tolist()
         elif process_name == "possion":
             cv = 1
             shape = 1 / (cv * cv)
             scale = cv * cv / request_rate
-            intervals = np.random.gamma(shape, scale, size=interval_lens).tolist()
+            intervals = self.np_rng.gamma(shape, scale, size=interval_lens).tolist()
         else:
             raise ValueError(
                 f"[Env] Unsupported prosess name: {process_name}, we currently support uniform, gamma and possion."

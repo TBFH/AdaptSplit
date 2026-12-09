@@ -207,6 +207,8 @@ class Request:
         self.policy = policy
 
         self.prefill_idx = None
+        self.routing = {}
+        self.original_input_len = len(prompt_token_ids)
 
     def get_priority(self) -> int:
         return self.priority
@@ -449,4 +451,3 @@ class MigratingRequest:
         self.req.prefill_idx = prefill_parallel_config.data_parallel_rank
         self.block_indexes = block_indexes
         self.prefill_parallel_config = prefill_parallel_config
-        

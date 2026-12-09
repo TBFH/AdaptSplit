@@ -353,7 +353,9 @@ class ExtraConfig:
         pb_profile: bool = False,
         pb_nlayer_thres: Optional[int] = None,
         pb_max_batchsize: Optional[int] = None,
-        auto_batchsize: bool = False
+        auto_batchsize: bool = False,
+        baseline_config=None,
+        agent_outputs_dir: Optional[str] = None
     ):
         self.print_log = print_log
         self.sched_bar = sched_bar
@@ -377,3 +379,5 @@ class ExtraConfig:
         self.pb_max_batchsize = pb_max_batchsize
 
         self.auto_batchsize = auto_batchsize
+        self.baseline_config = baseline_config or {}
+        self.agent_outputs_dir = agent_outputs_dir

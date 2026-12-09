@@ -304,6 +304,21 @@ class SingleStageLLMEngine(ABC):
                 handlers.append(getattr(worker, func_name).remote(*args))
         return handlers
     
+    def _record_prefill_forward(self, batch):
+        if not self.extra_configs.baseline_config:
+            return
+        prompts = [r for r in batch.requests if r.is_prefill_stage()]
+        traced = [r for r in prompts if "dopd" in r.routing or "prefill_unit" in r.routing]
+        if traced:
+            record = {
+                "timestamp": time.time(), "stage": str(self.stage),
+                "prefill_ids": [r.request_id for r in prompts],
+                "decode_ids": [r.request_id for r in batch.requests if not r.is_prefill_stage()],
+                "prefill_tokens": sum(r.get_input_len() for r in prompts),
+            }
+            for request in traced:
+                request.routing.setdefault("forwards", []).append(record)
+
     def remote_forward_async(self, *args):
         """
         call all worker's forward asynchronously and transmit intermediate results between workers
@@ -405,6 +420,22 @@ class PrefillStageLLMEngine(SingleStageLLMEngine):
         # pick next batch from scheduler
         batched_requests = self.scheduler.get_next_batch()
 
+        if len(batched_requests):
+            # allocate blocks as needed
+            failed_reqs = self.block_manager.allocate_blocks_batched(batched_requests)
+            if len(failed_reqs) > 0:
+                # 失败请求重新加入等待队列等待处理
+                for req in failed_reqs:
+                    req.sampling_params.max_tokens = req.sampling_params.max_tokens - len(req.generated_token_ids)
+                    req.prompt = req.prompt + ' ' + ' '.join(req.generated_tokens)
+                    req.prompt_token_ids += req.generated_token_ids
+                    req.generated_tokens = []
+                    req.generated_token_ids = []
+                    req.is_finished = False
+                    req.is_running = False
+                    self.scheduler.add_request(req)
+                    self.engine_on_request_fail_callback(req)    # 记录失败请求
+
         if len(batched_requests) == 0:
             # Two cases may cause len(batched_requests) == 0:
             # 1. No request in the waiting queue
@@ -428,23 +459,9 @@ class PrefillStageLLMEngine(SingleStageLLMEngine):
                         LifetimeEvent(LifetimeEventType.DecodingBegin),
                         True
                     )
-
-            # allocate blocks as needed
-            failed_reqs = self.block_manager.allocate_blocks_batched(batched_requests)
-            if len(failed_reqs) > 0:
-                # 失败请求重新加入等待队列等待处理
-                for req in failed_reqs:
-                    req.sampling_params.max_tokens = req.sampling_params.max_tokens - len(req.generated_token_ids)
-                    req.prompt = req.prompt + ' ' + ' '.join(req.generated_tokens)
-                    req.prompt_token_ids += req.generated_token_ids
-                    req.generated_tokens = []
-                    req.generated_token_ids = []
-                    req.is_finished = False
-                    req.is_running = False
-                    self.scheduler.add_request(req)
-                    self.engine_on_request_fail_callback(req)    # 记录失败请求
             
             # push the batch into pipeline
+            self._record_prefill_forward(batched_requests)
             batched_requests.start_one_iteration(time.time())
             self.batches_in_pipeline.append(batched_requests)
 
@@ -728,25 +745,7 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
         # this may also trigger swap_out if GPU blocks are not enough
         batched_requests = self.scheduler.get_next_batch()
 
-        if len(batched_requests) == 0:
-            self.batches_in_pipeline.append(batched_requests)
-            self.batches_ret_futures.append(None)
-            await asyncio.sleep(SLEEP_WHEN_DECODING_NO_REQUEST)
-        else:
-            # Log down the lifetime event
-            for request in batched_requests.requests:
-                if request.is_prefill_stage():
-                    self.engine_on_new_lifetime_event_callback(
-                        request.request_id,
-                        LifetimeEvent(LifetimeEventType.PrefillBegin)
-                    )
-                else:
-                    self.engine_on_new_lifetime_event_callback(
-                        request.request_id,
-                        LifetimeEvent(LifetimeEventType.DecodingBegin),
-                        True
-                    )
-                
+        if len(batched_requests):
             # Allocate blocks as needed
             failed_reqs = self.block_manager.allocate_blocks_batched(batched_requests)
             if len(failed_reqs) > 0:
@@ -766,12 +765,32 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                         self.scheduler.add_new_request(req)
                     self.engine_on_request_fail_callback(req)    # 记录失败请求
 
+        if len(batched_requests) == 0:
+            self.batches_in_pipeline.append(batched_requests)
+            self.batches_ret_futures.append(None)
+            await asyncio.sleep(SLEEP_WHEN_DECODING_NO_REQUEST)
+        else:
+            # Log down the lifetime event
+            for request in batched_requests.requests:
+                if request.is_prefill_stage():
+                    self.engine_on_new_lifetime_event_callback(
+                        request.request_id,
+                        LifetimeEvent(LifetimeEventType.PrefillBegin)
+                    )
+                else:
+                    self.engine_on_new_lifetime_event_callback(
+                        request.request_id,
+                        LifetimeEvent(LifetimeEventType.DecodingBegin),
+                        True
+                    )
+
             # Check if all requests are on GPU (i.e. not swapped out)
             assert self.block_manager.is_all_requests_on_gpu(
                 batched_requests
             ), "Some requests are currently swapped out to CPU"
 
             # push the batch into pipeline
+            self._record_prefill_forward(batched_requests)
             batched_requests.start_one_iteration(time.time())
             self.batches_in_pipeline.append(batched_requests)
 
@@ -888,4 +907,3 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
             self.scheduler.print_status()
         if self.extra_configs.sched_bar:
             self.scheduler.update_pbar()
-        

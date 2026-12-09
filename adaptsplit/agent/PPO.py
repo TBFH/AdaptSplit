@@ -225,7 +225,8 @@ class PPOAgent:
             next_states=rollout["next_states"],
             dones=rollout["dones"],
         )
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        if len(advantages) > 1:
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         batch_size = rollout["states"].shape[0]
         minibatch_size = min(self.config.minibatch_size, batch_size)
@@ -308,6 +309,7 @@ class OnlineSchedulerPolicy:
             raise FileNotFoundError(f"{model}-deploy_meta.json not found in {self.agent_outputs_dir}")
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.meta = meta
         self.state_dim = int(meta["state_dim"])
         self.action_dim = int(meta["action_dim"])
         self.hidden_dim = int(meta["hidden_dim"])
@@ -332,7 +334,7 @@ class OnlineSchedulerPolicy:
         self.state_mean = None
         self.state_var = None
         norm_path = self.agent_outputs_dir / f"{model}-final_state_norm.npz"
-        if self.use_state_norm and norm_path.exists():
+        if self.use_state_norm:
             arr = np.load(norm_path)
             self.state_mean = arr["mean"]
             self.state_var = arr["var"]

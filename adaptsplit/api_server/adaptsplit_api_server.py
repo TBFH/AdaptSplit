@@ -30,6 +30,7 @@ import uvicorn
 import adaptsplit
 import adaptsplit.engine
 from adaptsplit.llm import AsyncLLM
+from adaptsplit.baselines import UnroutablePrompt
 from adaptsplit.request import SamplingParams
 from adaptsplit.utils import random_uuid, set_random_seed
 from adaptsplit.logger import init_logger
@@ -50,6 +51,11 @@ logger = init_logger(__name__)
 
 TIMEOUT_KEEP_ALIVE = 300  # seconds.
 app = FastAPI()
+
+
+@app.exception_handler(UnroutablePrompt)
+async def unroutable(request, exc):
+    return JSONResponse({"error": str(exc)}, status_code=422)
 
 
 @app.post("/generate")
@@ -102,10 +108,35 @@ async def generate(request: Request) -> Response:
         text_output = prompt + ''.join([step_output[0].new_token for step_output in final_outputs])
         ret = {
             "text": text_output,
+            "request_id": request_id,
+            "route": str(step_output.request.policy),
+            "routing": step_output.request.routing,
+            "input_tokens": step_output.request.original_input_len,
             "timestamps": [step_output[1] for step_output in final_outputs],
             "lifetime_events": json_encode_lifetime_events(request_events)
         }
         return JSONResponse(ret)
+
+
+@app.get("/experiment")
+async def experiment():
+    if not getattr(engine, "ready", False):
+        return Response(status_code=503, content="Engine warmup in progress")
+    core = engine.engine
+    scheduler = core.global_scheduler
+    return {
+        "backend": "adaptsplit", "model": core.model_config.model.split("/")[-1],
+        "policy": scheduler.global_schedule_policy, "settings": core.extra_configs.baseline_config,
+        "prefill_devices": core.prefill_devices, "decoding_devices": core.decoding_devices,
+        "layers": engine.get_decoding_distribution(), "dtype": core.model_config.dtype,
+        "engine_args": vars(args),
+        "kv_block_size": core.cache_config.block_size,
+        "initial_max_batch": [e.sched_config.max_batch_size for e in core.prefill_engines] +
+                             [core.decoding_engine.scheduler.init_batch_size],
+        "kv_blocks": [e.block_manager.max_num_gpu_blocks for e in [*core.prefill_engines, core.decoding_engine]],
+        "max_tokens_per_batch": [e.sched_config.max_tokens_per_batch for e in [*core.prefill_engines, core.decoding_engine]],
+        "actor": scheduler.agent.meta if scheduler.agent else None,
+    }
 
 
 @app.post("/profile")
@@ -179,4 +210,3 @@ if __name__ == "__main__":
             pass
     
     asyncio.run(main_coroutine())
-    

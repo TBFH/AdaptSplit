@@ -33,6 +33,7 @@ from adaptsplit.single_stage_engine import (
 )
 from adaptsplit.lifetime import LifetimeEvent, LifetimeEventType
 from adaptsplit.global_scheduler import GlobalScheduler
+from adaptsplit.baselines import UnroutablePrompt
 
 from partitioning.uneven_partition import search_optimal_partition
 from partitioning.utils import profile_powers
@@ -251,7 +252,10 @@ class LLMEngine:
             prefill_engines=self.prefill_engines,
             decoding_engine=self.decoding_engine,
             global_schedule_policy=global_schedule_policy,
-            profile_func_callback=self.profile_all
+            profile_func_callback=self.profile_all,
+            settings=extra_configs.baseline_config,
+            agent_outputs_dir=extra_configs.agent_outputs_dir,
+            reject_callback=lambda rid, exc: self.request_outputs[rid].put_nowait(exc)
         )
         
         self.engine_initialized = False
@@ -370,6 +374,8 @@ class LLMEngine:
         Called by self.prefill_engine or self.decoding_engine when a new output token
         is generated
         """
+        if self.global_scheduler.splitwise is not None:
+            self.global_scheduler.splitwise.output(step_output.request)
         self.request_outputs[request_id].put_nowait(step_output)
         
     def _on_new_lifetime_event_callback(self, request_id: int, event: LifetimeEvent, dont_add_if_dup: bool = False):
@@ -387,8 +393,12 @@ class LLMEngine:
         if dont_add_if_dup and len(self.request_lifetime_events[request_id]) > 0 and dup_check(event):
             return
         self.request_lifetime_events[request_id].append(event)
+        if event.event_type == LifetimeEventType.PrefillBegin and self.global_scheduler.splitwise:
+            self.global_scheduler.splitwise.start_prefill(request_id)
 
     def _on_request_fail_callback(self, request: Request):
+        if self.global_scheduler.splitwise is not None:
+            self.global_scheduler.splitwise.retry(request)
         self.failed_requests.append(request.request_id)
         print(f"Num failed requests: {len(set(self.failed_requests))}, request.policy: {request.policy}")
         
@@ -488,6 +498,10 @@ class LLMEngine:
                 return
             except GeneratorExit:
                 return
+            if isinstance(step_output, UnroutablePrompt):
+                del self.request_outputs[req.request_id]
+                del self.request_lifetime_events[req.request_id]
+                raise step_output
             yield step_output
             if step_output.is_finished:
                 break
@@ -599,7 +613,8 @@ class LLMEngine:
     def reset_all(self):
         # decoding scheduler batchsize counter
         self.decoding_engine.scheduler.reset_batchsize_counter()
-        # request counter
+        # Start independent benchmark replays from the same routing state.
+        self.global_scheduler.reset()
         self.request_counter.reset()
     
     def profile_all(self) -> Dict[str, Any]:
@@ -677,7 +692,9 @@ def add_engine_cli_args(parser: argparse.ArgumentParser):
     )
     parser.add_argument('--decoding-pipeline-distribution', type=str, default="[]")
     parser.add_argument('--waiting-block-prop-threshold', type=float, default=0.5)
-    parser.add_argument("--global-schedule-policy", type=str, default="default")
+    parser.add_argument("--global-schedule-policy", choices=["default", "random", "hphd", "hpld", "lpld", "splitwise", "dopd"], default="default")
+    parser.add_argument("--baseline-config", help="JSON settings for the selected baseline")
+    parser.add_argument("--agent-outputs-dir", help="Deployable PPO checkpoint directory")
 
     parser.add_argument("--print-log", action="store_true", default=False)
     parser.add_argument("--sched-bar", action="store_true", default=False)
@@ -687,4 +704,3 @@ def add_engine_cli_args(parser: argparse.ArgumentParser):
     parser.add_argument("--pptimer-url", type=str, default=None)
     parser.add_argument("--prebenchmark", action="store_true", default=False)
     parser.add_argument("--auto-batchsize", action="store_true", default=False)
-    

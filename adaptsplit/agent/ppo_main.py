@@ -110,9 +110,13 @@ def save_deploy_artifacts(
     env: AdaptsplitSchedulingEnv,
     args: argparse.Namespace,
     state_norm: RunningNorm | None,
+    training_requests: int,
 ) -> None:
     meta = {
         "model": env.config.model,
+        "rd_method": args.rd_method,
+        "training_seed": args.seed,
+        "training_requests": training_requests,
         "state_dim": int(env.state_dim),
         "action_dim": int(env.action_dim),
         "hidden_dim": int(args.hidden_dim),
@@ -141,6 +145,8 @@ def train(args: argparse.Namespace) -> None:
     env = AdaptsplitSchedulingEnv(config=env_cfg)
 
     reward_model = build_reward_model(args, env)
+    # Pair actor and critic initialization across reward-model choices.
+    set_seed(args.seed)
     agent = PPOAgent(
         PPOConfig(
             state_dim=env.state_dim,
@@ -169,7 +175,10 @@ def train(args: argparse.Namespace) -> None:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    settings = {"arguments": vars(args), "environment": json.loads(Path(args.env_config).read_text())}
+    (output_dir / "training_config.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
     history = []
+    training_requests = 0
 
     try:
         for episode_idx in range(1, args.total_episodes + 1):
@@ -220,7 +229,11 @@ def train(args: argparse.Namespace) -> None:
 
             reward_metrics = agent.train_reward_model(trajectory_buffer)
             policy_metrics = agent.train_policy(rollout)
+            training_requests += len(rollout)
             episode_metrics = {
+                "training_requests": training_requests,
+                "request_ids": [item.request_id for item in env._episode_requests],
+                "intervals_s": env._intervals,
                 "episode": episode_idx,
                 "episodic_return": float(episode_return),
             }
@@ -231,10 +244,15 @@ def train(args: argparse.Namespace) -> None:
 
             if episode_idx % args.log_interval == 0:
                 log_metrics = copy.deepcopy(episode_metrics)
-                log_metrics.pop("completed_requests", None)
+                for key in ("completed_requests", "request_ids", "intervals_s"):
+                    log_metrics.pop(key, None)
                 print(json.dumps(log_metrics, ensure_ascii=False, indent=2))
 
-            if episode_idx % args.save_interval == 0:
+            if episode_idx % args.save_interval == 0 or episode_idx == args.total_episodes:
+                checkpoint = output_dir / f"episode-{episode_idx}"
+                checkpoint.mkdir(exist_ok=True)
+                torch.save(agent.actor.state_dict(), checkpoint / f"{env_cfg.model}-final_actor.pt")
+                save_deploy_artifacts(checkpoint, env, args, state_norm, training_requests)
                 agent.save(str(output_dir / f"{env_cfg.model}-checkpoint_ep{episode_idx}"))
                 with open(output_dir / f"{env_cfg.model}-history.json", "w", encoding="utf-8") as f:
                     json.dump(history, f, ensure_ascii=False, indent=2)
@@ -242,7 +260,7 @@ def train(args: argparse.Namespace) -> None:
             time.sleep(10)
 
         agent.save(str(output_dir / f"{env_cfg.model}-final"))
-        save_deploy_artifacts(output_dir, env, args, state_norm)
+        save_deploy_artifacts(output_dir, env, args, state_norm, training_requests)
         with open(output_dir / f"{env_cfg.model}-history.json", "w", encoding="utf-8") as f:
             json.dump(history, f, ensure_ascii=False, indent=2)
     finally:
