@@ -15,11 +15,21 @@ from adaptsplit.logger import init_logger
 from adaptsplit.request import Request, BatchedRequests, MigratingRequest
 from adaptsplit.utils import Policy
 
-from adaptsplit.agent.PPO import OnlineSchedulerPolicy
-
 logger = init_logger(__name__)
 
 random.seed(1)
+
+
+def load_scheduler_agent(model, agent_outputs_dir):
+    from adaptsplit.agent.PPO import OnlineSchedulerPolicy
+
+    agent_dir = Path(__file__).resolve().parent / "agent"
+    return OnlineSchedulerPolicy(
+        model=model,
+        agent_outputs_dir=agent_outputs_dir or agent_dir / "outputs",
+        embedder_dir=agent_dir / "sentence_embedding/generated",
+    )
+
 
 class GlobalScheduler:
     """
@@ -48,16 +58,12 @@ class GlobalScheduler:
         profile_func_callback: Optional[Callable[[], Dict[str, Any]]] = None,
         settings=None,
         agent_outputs_dir=None,
-        reject_callback=None
+        reject_callback=None,
+        agent=None,
     ):
-        if global_schedule_policy == 'default':
-            self.agent = OnlineSchedulerPolicy(
-                model=model,
-                agent_outputs_dir=agent_outputs_dir or Path(__file__).parent / "agent/outputs",
-                embedder_dir="/home/austin/repos/AdaptSplit/AdaptSplit/adaptsplit/agent/sentence_embedding/generated",
-            )
-        else:
-            self.agent = None
+        self.agent = agent
+        if global_schedule_policy == 'default' and self.agent is None:
+            self.agent = load_scheduler_agent(model, agent_outputs_dir)
         self.request_queue = asyncio.Queue()
         # engines
         self.prefill_engines = prefill_engines
@@ -123,9 +129,6 @@ class GlobalScheduler:
                 assert (
                     self.profile_func_callback != None
                 ), "[GlobalScheduler] No profile_func_callback found"
-                assert (
-                    request.sampling_params.ttft_slo and request.sampling_params.tpot_slo
-                ), "[GlobalScheduler] ttft and tpot slo for request is needed when global_schedule_policy is 'default'"
                 profiles = self.profile_func_callback()
                 policy = self.agent.predict(request, profiles)
             else:

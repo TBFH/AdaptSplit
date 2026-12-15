@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Callable
 import copy
 from functools import lru_cache
@@ -84,6 +85,20 @@ def sim_ee(
 '''
 贪心找到局部最优解，初始时按设备算力分配层数开始搜索，找到最大能效策略
 '''
+def predictor_paths(model: str, devices: List[str]) -> Dict[str, Path]:
+    directory = Path(__file__).resolve().parent / "checkpoints"
+    paths = {device: directory / f"{model}-{device}.pt" for device in devices}
+    missing = [str(path) for path in paths.values() if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "自动非均匀分层需要每台解码设备对应的预测器。缺少以下文件\n"
+            + "\n".join(missing)
+            + "\n请先在 partitioning 下训练预测器，或手动设置 pipeline_distribution"
+            "（服务端参数 --decoding-pipeline-distribution）。"
+        )
+    return paths
+
+
 def search_optimal_partition(
     model: str,
     devices: List[str],
@@ -108,9 +123,9 @@ def search_optimal_partition(
     ), "too many devices for partitioning"
 
     predictors: Dict[str, PredictorBundle] = {}
-    for device in devices:
+    for device, path in predictor_paths(model, devices).items():
         predictors[device] = load_predictor(
-            checkpoint_path=f"/home/austin/repos/AdaptSplit/AdaptSplit/partitioning/checkpoints/{model}-{device}.pt",
+            checkpoint_path=str(path),
             device="cuda"
         )
     simulator = PipelineSimulator(devices)

@@ -68,10 +68,18 @@ async def generate(request: Request) -> Response:
     - other fields: the sampling parameters (See `SamplingParams` for details).
     """
     logger.info("Received a request.")
-    request_dict = await request.json()
-    prompt = request_dict.pop("prompt")
-    stream = request_dict.pop("stream", False)
-    sampling_params = SamplingParams(**request_dict)
+    if not getattr(engine, "ready", False):
+        return JSONResponse({"error": "Engine warmup in progress"}, status_code=503)
+    try:
+        request_dict = await request.json()
+        if not isinstance(request_dict, dict) or not isinstance(request_dict.get("prompt"), str):
+            raise ValueError("Provide a prompt string in the request JSON.")
+        prompt = request_dict.pop("prompt")
+        stream = request_dict.pop("stream", False)
+        sampling_params = SamplingParams(**request_dict)
+        sampling_params.verify_routing(engine.engine.global_scheduler.global_schedule_policy)
+    except (TypeError, ValueError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=422)
     request_id = random_uuid()
     results_generator = engine.generate(
         request_id, prompt=prompt, sampling_params=sampling_params

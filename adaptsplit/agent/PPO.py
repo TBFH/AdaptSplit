@@ -305,10 +305,19 @@ class OnlineSchedulerPolicy:
         self.device = torch.device(device)
 
         meta_path = self.agent_outputs_dir / f"{model}-deploy_meta.json"
-        if not meta_path.exists():
-            raise FileNotFoundError(f"{model}-deploy_meta.json not found in {self.agent_outputs_dir}")
-
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        actor_path = self.agent_outputs_dir / f"{model}-final_actor.pt"
+        norm_path = self.agent_outputs_dir / f"{model}-final_state_norm.npz"
+        required = [meta_path, actor_path, Path(embedder_dir) / "response_0.npy"]
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        if meta.get("use_state_norm"):
+            required.append(norm_path)
+        missing = [str(path) for path in required if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(
+                "global_schedule_policy='default' 需要训练好的 PPO 调度器。缺少以下文件\n"
+                + "\n".join(missing)
+                + "\n请先准备对应模型的调度器，或将策略改成 random、hphd、hpld、lpld 等。"
+            )
         self.meta = meta
         self.state_dim = int(meta["state_dim"])
         self.action_dim = int(meta["action_dim"])
@@ -322,7 +331,6 @@ class OnlineSchedulerPolicy:
             hidden_dim=self.hidden_dim,
         ).to(self.device)
 
-        actor_path = self.agent_outputs_dir / f"{model}-final_actor.pt"
         self.actor.load_state_dict(torch.load(actor_path, map_location=self.device))
         self.actor.eval()
 
@@ -333,7 +341,6 @@ class OnlineSchedulerPolicy:
 
         self.state_mean = None
         self.state_var = None
-        norm_path = self.agent_outputs_dir / f"{model}-final_state_norm.npz"
         if self.use_state_norm:
             arr = np.load(norm_path)
             self.state_mean = arr["mean"]

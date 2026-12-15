@@ -242,14 +242,14 @@ class SingleStageLLMEngine(ABC):
                 init_handlers.append(worker.ready.remote())
             self.workers.append(workers)
             
-        await asyncio.wait(init_handlers)
+        await asyncio.gather(*init_handlers)
 
     async def _init_model(self):
         """
         init model by call init_model() on all workers
         """
         handlers = self._remote_call_all_workers_async("init_model")
-        await asyncio.wait(handlers)
+        await asyncio.gather(*handlers)
 
     async def _init_kvcache(self):
         """
@@ -720,8 +720,7 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
             remote_prefill_kvcache = prefill_worker.send_kvcache.remote(migrating_req.block_indexes, prefill_bound)
             handle = decode_worker.receive_kvcache.remote(target_block_indexes, decode_bound, remote_prefill_kvcache)
             handles.append(handle)
-        # ray.get(handles)
-        await asyncio.wait(handles)
+        await asyncio.gather(*handles)
 
 
         self.engine_on_new_lifetime_event_callback(

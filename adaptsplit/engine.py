@@ -4,6 +4,7 @@ from typing import List, Optional, Tuple, Dict, Any, AsyncGenerator
 import asyncio
 import math
 import argparse
+from pathlib import Path
 import requests
 import ray
 from ray.util.placement_group import PlacementGroup
@@ -32,11 +33,9 @@ from adaptsplit.single_stage_engine import (
     DecodingStageLLMEngine
 )
 from adaptsplit.lifetime import LifetimeEvent, LifetimeEventType
-from adaptsplit.global_scheduler import GlobalScheduler
+from adaptsplit.global_scheduler import GlobalScheduler, load_scheduler_agent
 from adaptsplit.baselines import UnroutablePrompt
 
-from partitioning.uneven_partition import search_optimal_partition
-from partitioning.utils import profile_powers
 
 logger = init_logger(__name__)
 
@@ -132,14 +131,40 @@ class LLMEngine:
         if len(disagg_parallel_config.prefill.pipeline_distribution) == 0:
             pp_size = disagg_parallel_config.prefill.pipeline_parallel_size
             disagg_parallel_config.prefill.pipeline_distribution = [model_config.get_num_layers() // pp_size] * pp_size
-        # if len(disagg_parallel_config.decoding.pipeline_distribution) == 0:
-        #     pp_size = disagg_parallel_config.decoding.pipeline_parallel_size
-        #     disagg_parallel_config.decoding.pipeline_distribution = [model_config.get_num_layers() // pp_size] * pp_size
+        layers = disagg_parallel_config.decoding.pipeline_distribution
+        model_name = Path(model_config.model).name
+        if not layers:
+            from partitioning.uneven_partition import predictor_paths, search_optimal_partition
+
+            if decoding_devices is not None:
+                predictor_paths(model_name, decoding_devices)
+        # The two partitioning benchmarks intentionally load only part of the model.
+        if layers and not (extra_configs.pb_profile or extra_configs.prebenchmark):
+            if any(type(n) is not int or n < 1 for n in layers) or sum(layers) != model_config.get_num_layers():
+                raise ValueError(
+                    f"Decoding layers {layers} must be positive integers adding up to "
+                    f"{model_config.get_num_layers()} for {model_config.model}. "
+                    "Use [] to search for a partition automatically."
+                )
+
+        # Check local training outputs before connecting to Ray or reserving GPUs.
+        agent = None
+        if global_schedule_policy == "default":
+            agent = load_scheduler_agent(model_name, extra_configs.agent_outputs_dir)
 
         self.model_config = model_config
         self.cache_config = cache_config
         self.prefill_sched_config = prefill_sched_config
         self.decoding_sched_config = decoding_sched_config
+        if global_schedule_policy in ("splitwise", "dopd") and not extra_configs.baseline_config:
+            # Direct smoke runs use short prompts. Formal experiments pass calibrated settings.
+            extra_configs = copy.copy(extra_configs)
+            if global_schedule_policy == "splitwise":
+                extra_configs.baseline_config = dict(prefill_threshold=512, decode_threshold=256,
+                                                     mean_output_tokens=16)
+            else:
+                extra_configs.baseline_config = dict(ultra_short=8, initial_budget=32,
+                                                     window_s=30, max_wait_ms=25)
         self.extra_configs = extra_configs
 
         self.request_counter = Counter()
@@ -173,25 +198,26 @@ class LLMEngine:
         self._device_nodeid_mapping()
 
         self.node_resources = {}
-        self._init_inspect()
+        if prefill_devices is None or decoding_devices is None or not layers:
+            self._init_inspect()
 
         self.disagg_parallel_config = disagg_parallel_config
+        prefill_deployment, decoding_deployment = self._init_deployments()
+        self.prefill_devices = [self.device_map[node] for node in prefill_deployment]
+        self.decoding_devices = [self.device_map[node] for node in decoding_deployment]
 
         self.search_time = -1.0
-        if len(disagg_parallel_config.decoding.pipeline_distribution) == 0:
+        if not layers:
             search_start = time.time()
             disagg_parallel_config.decoding.pipeline_distribution = search_optimal_partition(
-                model=self.model_config.model.split("/")[-1],
-                devices=decoding_devices,
+                model=model_name,
+                devices=self.decoding_devices,
                 nlayer_range=self._cal_nlayer_range(),
                 total_nlayer=self.model_config.get_num_layers(),
                 max_batch_size_callback=self._max_batch_size_callback
             )
             self.search_time = time.time() - search_start
 
-        self.disagg_parallel_config = disagg_parallel_config
-
-        prefill_deployment, decoding_deployment = self._init_deployments()
         print(f"\033[1;34m prefill_deployment: {prefill_deployment} \t\t decoding_deployment: {decoding_deployment} \033[0m")
         
         logger.info("Initializing prefill stage LLM engine")
@@ -248,13 +274,13 @@ class LLMEngine:
 
         # Initialize global scheduler
         self.global_scheduler = GlobalScheduler(
-            model=self.model_config.model.split('/')[-1],
+            model=model_name,
             prefill_engines=self.prefill_engines,
             decoding_engine=self.decoding_engine,
             global_schedule_policy=global_schedule_policy,
             profile_func_callback=self.profile_all,
             settings=extra_configs.baseline_config,
-            agent_outputs_dir=extra_configs.agent_outputs_dir,
+            agent=agent,
             reject_callback=lambda rid, exc: self.request_outputs[rid].put_nowait(exc)
         )
         
@@ -304,70 +330,54 @@ class LLMEngine:
 
 
     def _init_inspect(self):
-        nodes = ray.nodes()
+        requested = None
+        if self.prefill_devices is not None and self.decoding_devices is not None:
+            requested = set(self.prefill_devices + self.decoding_devices)
         futures = []
-        for i, node in enumerate(nodes):
-            if node['Alive']:
-                node_id = node['NodeID']
-                future = resource_inspect.options(
-                    scheduling_strategy=NodeAffinitySchedulingStrategy(
-                        node_id=node_id, soft=False
-                    )
-                ).remote()
-                futures.append((node_id, future))
-        # Save & Print out Inspects Data
-        for idx, (node_id, future) in enumerate(futures):
-            result = ray.get(future)
-            self.node_resources[node_id] = result
-            # outlog = ''
-            # outlog += f'[Worker{idx}] NodeID: {node_id}\n'
-            # outlog += f'[Worker{idx}] Device: {self.device_map[node_id]}\n'
-            # outlog += f'[Worker{idx}] Used/Total VRAM: {result["Used_VRAM"]/1024:.1f}/{result["Total_VRAM"]/1024:.1f} GB ({(result["Used_VRAM"]/result["Total_VRAM"])*100:.1f}%)\n'
-            # outlog += f'[Worker{idx}] Free VRAM: {result["Free_VRAM"]/1024:.1f} GB\n'
-            # print(outlog)
+        for node_id, device in self.device_map.items():
+            if requested is not None and device not in requested:
+                continue
+            future = resource_inspect.options(
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
+            ).remote()
+            futures.append((node_id, future))
+        for node_id, future in futures:
+            self.node_resources[node_id] = ray.get(future)
 
     def _device_nodeid_mapping(self):
-        nodes = ray.nodes()
-        for node in nodes:
-            if node['Alive']:
-                node_id = node['NodeID']
-                resources = list(node['Resources'].keys())
-                for el in resources:
-                    if el.startswith('device'):
-                        device = el.split(':',1)[1]
-                self.device_map[node_id] = device
+        for node in ray.nodes():
+            if not node['Alive']:
+                continue
+            resources = node['Resources']
+            if resources.get('GPU', 0) >= 1:
+                for key in resources:
+                    if key.startswith('device:'):
+                        self.device_map[node['NodeID']] = key.split(':', 1)[1]
+                        break
 
     def _init_deployments(self):
-        selected = []
+        by_name = {name: node_id for node_id, name in self.device_map.items()}
+        explicit = (self.prefill_devices or []) + (self.decoding_devices or [])
+        if len(set(explicit)) != len(explicit):
+            raise ValueError(f"Each GPU device can be assigned only once: {explicit}")
+        missing = set(explicit) - by_name.keys()
+        if missing:
+            raise ValueError(f"GPU devices missing from the Ray cluster: {sorted(missing)}")
+        available = [node for node, res in self.node_resources.items()
+                     if res['Free_VRAM'] > 4096 and self.device_map[node] not in explicit]
 
-        def get_deployment(deployment:List, available_devices:List, parallel_size:int):
-            if available_devices:
-                device_map_rvt = {v:k for k,v in self.device_map.items()}
-                for node in available_devices:
-                    if node not in device_map_rvt:
-                        raise RuntimeError(f"Node [{node}] not found in cluster")
-                    if node in selected:
-                        raise RuntimeError(f"Node [{node}] is already used")
-                    deployment.append(device_map_rvt[node])
-                    selected.extend([node, device_map_rvt[node]])
-            else:
-                # Todo: Auto division to High-End and Low-End nodes
-                cnt = 0
-                for node_id, res in self.node_resources.items():
-                    # if res['Free_VRAM'] > 4096 and 'jetson' in self.device_map[node_id] and node_id not in selected and cnt < parallel_size:
-                    if res['Free_VRAM'] > 4096 and node_id not in selected and cnt < parallel_size:
-                        deployment.append(node_id)
-                        selected.extend([self.device_map[node_id], node_id])
-                        cnt += 1
-            return deployment
+        def select(devices, count):
+            if devices is not None:
+                return [by_name[name] for name in devices]
+            if len(available) < count:
+                raise RuntimeError(f"Need {count} more GPU nodes, found {len(available)}")
+            nodes = available[:count]
+            del available[:count]
+            return nodes
 
-        prefill_deployment = []
-        decoding_deployment = []
-        # prefill_size = self.disagg_parallel_config.prefill.pipeline_parallel_size * self.disagg_parallel_config.prefill.tensor_parallel_size
         prefill_size = self.disagg_parallel_config.prefill.data_parallel_size
-        decoding_size = self.disagg_parallel_config.decoding.pipeline_parallel_size * self.disagg_parallel_config.decoding.tensor_parallel_size
-        return get_deployment(prefill_deployment, self.prefill_devices, prefill_size), \
-                get_deployment(decoding_deployment, self.decoding_devices, decoding_size)
+        decoding_size = self.disagg_parallel_config.decoding.world_size
+        return select(self.prefill_devices, prefill_size), select(self.decoding_devices, decoding_size)
     
     def _on_new_step_output_callback(self, request_id: int, step_output: StepOutput):
         """
@@ -473,6 +483,7 @@ class LLMEngine:
         used in a for loop. For example, `async for output in engine.generate(...)`
         """
         assert self.engine_initialized, "Engine not initialized. Please call engine.initialize() before generating."
+        sampling_params.verify_routing(self.global_scheduler.global_schedule_policy)
         req = create_request(
             prompt,
             prompt_token_ids,
@@ -643,6 +654,8 @@ class LLMEngine:
         }
 
     def summary_all(self, start: float, end: float) -> Dict[str, Any]:
+        from partitioning.utils import profile_powers
+
         return profile_powers(
             devices=self.prefill_devices + self.decoding_devices,
             start=start,
@@ -690,9 +703,12 @@ def add_engine_cli_args(parser: argparse.ArgumentParser):
         type=str,
         default="['jetson-64g-4', 'jetson-16g-2', 'jetson-16g-8', 'jetson-8g-1']"
     )
-    parser.add_argument('--decoding-pipeline-distribution', type=str, default="[]")
+    parser.add_argument('--decoding-pipeline-distribution', type=str, default="[]",
+                        help="按解码设备顺序指定各自的层数。省略或填 [] 时，使用训练好的预测器自动分层。")
     parser.add_argument('--waiting-block-prop-threshold', type=float, default=0.5)
-    parser.add_argument("--global-schedule-policy", choices=["default", "random", "hphd", "hpld", "lpld", "splitwise", "dopd"], default="default")
+    parser.add_argument("--global-schedule-policy",
+                        choices=["default", "random", "hphd", "hpld", "lpld", "splitwise", "dopd"],
+                        default="default", help="只有 default 需要加载训练好的 PPO 调度器。")
     parser.add_argument("--baseline-config", help="JSON settings for the selected baseline")
     parser.add_argument("--agent-outputs-dir", help="Deployable PPO checkpoint directory")
 

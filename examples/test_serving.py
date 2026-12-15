@@ -45,7 +45,7 @@ llm = OfflineLLM(
         ),
         decoding=ParallelConfig(
             pipeline_parallel_size=4,
-            # pipeline_distribution=[9, 6, 6, 3]
+            pipeline_distribution=[9, 6, 6, 3]
         )
     ),
     prefill_devices=['pc-3090', 'pc-4090'],

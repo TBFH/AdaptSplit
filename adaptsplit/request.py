@@ -1,5 +1,7 @@
 """Sampling parameters for text generation."""
 from typing import List, Optional, Union, Tuple
+from copy import copy
+import math
 import time
 
 from adaptsplit.utils import Counter, Policy
@@ -42,7 +44,7 @@ class SamplingParams:
             tokens after the EOS token is generated.
         max_tokens: Maximum number of tokens to generate per output sequence.
         logprobs: Number of log probabilities to return per output token.
-        policy: global scheduling policy, "HPHD", "HPLD" or "LPLD"
+        policy: per-request route override, "hphd", "hpld" or "lpld"
     """
 
     _SAMPLING_EPS = 1e-5
@@ -92,6 +94,15 @@ class SamplingParams:
         elif self.temperature < self._SAMPLING_EPS:
             # Zero temperature means greedy sampling.
             self._verify_greedy_sampling()
+
+    def verify_routing(self, global_policy: str) -> None:
+        if self.policy is not None:
+            Policy(self.policy)
+        elif global_policy == "default":
+            for name in ("ttft_slo", "tpot_slo"):
+                value = getattr(self, name)
+                if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"The default PPO policy requires a positive {name} in milliseconds.")
 
     def _verify_args(self) -> None:
         if self.n < 1:
@@ -191,8 +202,9 @@ class Request:
         self.arrival_time = arrival_time
         self.request_id = request_id
         self.prompt = prompt
-        self.prompt_token_ids = prompt_token_ids
-        self.sampling_params = sampling_params
+        # A KV retry appends to the prompt and reduces this request's remaining token budget.
+        self.prompt_token_ids = list(prompt_token_ids)
+        self.sampling_params = copy(sampling_params)
 
         # dynamic states
         self.generated_tokens = []

@@ -1,5 +1,6 @@
 import time
 import json
+import weakref
 from pathlib import Path
 from typing import List, Union, Optional, Dict, Any, AsyncGenerator
 
@@ -23,6 +24,15 @@ from adaptsplit.request import Request, SamplingParams
 
 
 logger = init_logger(__name__)
+
+
+def _close_offline_loop(loop):
+    pending = asyncio.all_tasks(loop)
+    for task in pending:
+        task.cancel()
+    if pending:
+        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+    loop.close()
 
 
 class OfflineLLM:
@@ -56,8 +66,12 @@ class OfflineLLM:
             decoding_devices,
             global_schedule_policy
         )
-        self.extra_configs = extra_configs
+        self.extra_configs = self.engine.extra_configs
         asyncio.run(self.engine.initialize())
+        # The dispatch and KV migration queues belong to one loop across generate() calls.
+        self._loop = asyncio.new_event_loop()
+        self._engine_task = None
+        self._close_loop = weakref.finalize(self, _close_offline_loop, self._loop)
 
     def generate(
         self,
@@ -100,21 +114,35 @@ class OfflineLLM:
                 pbar.update(1)
             return step_outputs
         
-        async def generate_main() -> List[List[StepOutput]]:
-            event_loop_task = asyncio.create_task(self.engine.start_all_event_loops())
+        async def run_batch() -> List[List[StepOutput]]:
             await self.engine.warmup()
+            return await asyncio.gather(*(deal_with_request_coroutine(i) for i in range(num_requests)))
 
-            request_tasks = []
-            for i in range(num_requests):
-                request_tasks.append(asyncio.create_task(deal_with_request_coroutine(i)))
-            result = await asyncio.gather(*request_tasks)
+        async def generate_main() -> List[List[StepOutput]]:
+            if self._engine_task is None:
+                self._engine_task = asyncio.create_task(self.engine.start_all_event_loops())
+            batch_task = asyncio.create_task(run_batch())
+            try:
+                done, _ = await asyncio.wait((self._engine_task, batch_task), return_when=asyncio.FIRST_COMPLETED)
+                if self._engine_task in done:
+                    await self._engine_task
+                    raise RuntimeError("Engine stopped before the offline batch finished")
+                return await batch_task
+            finally:
+                batch_task.cancel()
+                await asyncio.gather(batch_task, return_exceptions=True)
+                if self.extra_configs.req_pbar:
+                    pbar.close()
 
-            event_loop_task.cancel()
-            if self.extra_configs.req_pbar:
-                pbar.close()
-            return result
+        try:
+            return self._loop.run_until_complete(generate_main())
+        except BaseException:
+            self.close()
+            raise
 
-        return asyncio.run(generate_main())
+    def close(self) -> None:
+        """Stop the offline scheduling tasks after the last generate() call."""
+        self._close_loop()
     
     def collect_records(self) -> None:
         time.sleep(1)
@@ -169,7 +197,7 @@ class AsyncLLM:
             decoding_devices,
             global_schedule_policy
         )
-        self.extra_configs = extra_configs
+        self.extra_configs = self.engine.extra_configs
         asyncio.run(self.engine.initialize())
     
     def from_engine_args(
@@ -235,10 +263,15 @@ class AsyncLLM:
         
         This function should be called at the beginning of the server.
         """
-        event_loop_task = asyncio.create_task(self.engine.start_all_event_loops())
-        await self.engine.warmup()
-        self.ready = True
-        await event_loop_task
+        async def warmup():
+            await self.engine.warmup()
+            self.ready = True
+            logger.info("Engine ready to accept requests.")
+
+        try:
+            await asyncio.gather(self.engine.start_all_event_loops(), warmup())
+        finally:
+            self.ready = False
         
     async def generate(
         self,
