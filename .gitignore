@@ -23,6 +23,7 @@ profile_database
 
 adaptsplit/agent/**/outputs/
 adaptsplit/agent/**/generated/
+examples/**/outputs/
 
 # C extensions
 *.so

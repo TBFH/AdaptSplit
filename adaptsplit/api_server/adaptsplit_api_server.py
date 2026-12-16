@@ -85,6 +85,25 @@ async def generate(request: Request) -> Response:
         request_id, prompt=prompt, sampling_params=sampling_params
     )
 
+    if stream == "tsc":
+        # Send each token immediately. Return diagnostic metadata after the last token.
+        async def timed_stream():
+            try:
+                async for step in results_generator:
+                    frame = {"timestamp": time.time(), "token": step.new_token}
+                    yield (json.dumps(frame) + "\n").encode()
+            except UnroutablePrompt as exc:
+                # StreamingResponse has already sent the HTTP headers.
+                yield (json.dumps({"request_id": request_id, "error": str(exc)}) + "\n").encode()
+                return
+            meta = {"request_id": request_id, "input_tokens": step.request.original_input_len}
+            meta.update(route=str(step.request.policy), routing=step.request.routing)
+            events = engine.get_and_pop_request_lifetime_events(request_id)
+            meta["lifetime_events"] = json_encode_lifetime_events(events)
+            yield (json.dumps(meta) + "\n").encode()
+
+        return StreamingResponse(timed_stream(), media_type="application/x-ndjson")
+
     if stream:
         # Streaming case
         async def stream_results() -> AsyncGenerator[bytes, None]:
@@ -133,7 +152,7 @@ async def experiment():
     core = engine.engine
     scheduler = core.global_scheduler
     return {
-        "backend": "adaptsplit", "model": core.model_config.model.split("/")[-1],
+        "backend": "adaptsplit", "tsc_stream": True, "model": core.model_config.model.split("/")[-1],
         "policy": scheduler.global_schedule_policy, "settings": core.extra_configs.baseline_config,
         "prefill_devices": core.prefill_devices, "decoding_devices": core.decoding_devices,
         "layers": engine.get_decoding_distribution(), "dtype": core.model_config.dtype,
@@ -159,6 +178,12 @@ async def summary(request: Request) -> Response:
     request_dict = await request.json()
     start = request_dict["start"]
     end = request_dict["end"]
+    if request_dict.get("include_samples"):
+        from partitioning.utils import get_avg_power, power_samples_in_window
+
+        devices = engine.engine.prefill_devices + engine.engine.decoding_devices
+        samples = await asyncio.to_thread(power_samples_in_window, devices, start, end)
+        return JSONResponse({"power_samples_w": samples, "average_power_w": get_avg_power(samples, avg=True)})
     summarys = engine.summary(start, end)
     summarys.pop('pc-3090-1', None)
     return JSONResponse(summarys)

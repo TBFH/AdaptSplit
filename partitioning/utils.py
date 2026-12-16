@@ -1,5 +1,6 @@
 import requests
 import json
+import math
 import time
 
 import sys
@@ -275,7 +276,7 @@ def mnserver_query_range(query, start, end, step):
         print(f"错误信息: {response.text}")
 
 
-def grafana_query_instant(query):
+def grafana_query_instant(query, at=None):
     '''
     直接调用Grafana API接口查找当前时刻的监控数据，根据传入的PromQL语法字符串查找
     
@@ -288,6 +289,8 @@ def grafana_query_instant(query):
         'Authorization': f'Bearer {grafana_key}'
     }
     data = { "query": query }
+    if at is not None:
+        data["time"] = at
     # 发送http请求
     response = requests.post(
         base_url,
@@ -352,10 +355,10 @@ def sort_power_data(*fetched_list):
         for node in fetched['data']['result']:
             node_name = node['metric']['instance']
             if 'jetson' in node_name:
-                val = [[int(time), float(power)/1000] for time, power in node['values']]
+                val = [[timestamp, float(power)/1000] for timestamp, power in node['values']]
                 res[node_name] = val
             elif 'pc' in node_name:
-                val = [[int(time), float(power)] for time, power in node['values']]
+                val = [[timestamp, float(power)] for timestamp, power in node['values']]
                 res[f"{node_name}-{node['metric']['gpu']}"] = val
     
     return res
@@ -520,6 +523,33 @@ def profile_power(devices, duration, step, plot_dir=None, avg=True):
     power_data = get_avg_power(power_data, avg)
     
     return power_data
+
+
+def power_samples_in_window(devices, start, end):
+    """按实际采集时间取功率。query_range 的每秒查询结果可能重复同一个实测值。"""
+    jetson = [d for d in devices if d.startswith("jetson-")]
+    pc = [d for d in devices if d.startswith("pc-")]
+    queries = []
+    if jetson:
+        queries.append('integrated_power_mW{instance=~"' + "|".join(jetson) + '", statistic="power"}')
+    if pc:
+        queries.append('DCGM_FI_DEV_POWER_USAGE{instance=~"' + "|".join(pc) + '", gpu="0"}')
+
+    # Prometheus 的范围选择器左开右闭。多取一秒后按请求的精确起止时间筛选。
+    seconds = math.ceil(end - start) + 1
+    results = []
+    for query in queries:
+        result = grafana_query_instant(f"{query}[{seconds}s]", at=end)
+        if not result or result["status"] != "success":
+            raise RuntimeError("Grafana 功耗查询失败，请查看 API 服务日志")
+        results.append(result)
+    samples = sort_power_data(*results)
+    selected = {}
+    for device, points in samples.items():
+        inside = [[t, watts] for t, watts in points if start <= t <= end]
+        if inside:
+            selected[device] = inside
+    return selected
 
 
 def profile_powers(devices, start, end, step, plot_dir=None, avg=True):

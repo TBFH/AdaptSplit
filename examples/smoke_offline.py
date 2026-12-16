@@ -16,12 +16,12 @@ from adaptsplit.config import (
 # 2. GLOBAL_POLICY 可改为 hphd、hpld、lpld、splitwise 或 dopd，这些策略都可以直接用。
 #    改为 default 才需要训练好的 PPO。用其他目录下的权重时，把 AGENT_OUTPUTS_DIR 改成该目录。
 #    两个选项可以独立改，比如手动分层搭配 default，只要准备好 PPO 即可。
-# MODEL = "/mnt/Data/austin/hf_models/Llama-2-7b-chat-hf"
-MODEL = "/mnt/Data/austin/hf_models/opt-1.3b"
+MODEL = "/mnt/Data/austin/hf_models/Llama-2-7b-chat-hf"
+# MODEL = "/mnt/Data/austin/hf_models/opt-1.3b"
 PREFILL_DEVICES = ["pc-3090", "pc-4090"]
 DECODING_DEVICES = ['jetson-64g-1','jetson-16g-2','jetson-16g-3','jetson-8g-2']
-# LAYERS = [13, 7, 7, 5]
-LAYERS = [9, 6, 6, 3]
+LAYERS = [14, 8, 8, 2]
+# LAYERS = [9, 6, 6, 3]
 GLOBAL_POLICY = "random"
 AGENT_OUTPUTS_DIR = None
 TTFT_SLO_MS = 1200

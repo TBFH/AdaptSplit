@@ -8,15 +8,17 @@
 # ```
 # python /home/austin/tools/ray_test/rayserve_pods.py --sync-adaptsplit --asyn
 # ```
+# 启动前还需要注意检查A100开发机上是否有足够显存，因为不管离线还是在线引擎都是在开发机本地启动的，一些中间变量可能占用少量显存，只不过模型权重及kvcache这些显存大头是在集群设备worker上。
+# 若要更改开发机的显存占用在哪张卡上，可以修改 engine.py 中的 os.environ['CUDA_VISIBLE_DEVICES']
 #
 # 终端 A 启动 API 服务。下面按 Llama-2-7B 和四台 Jetson 写，设备顺序与分层顺序相同。
-# ```
-# python -m adaptsplit.api_server.adaptsplit_api_server \
-#   --host 127.0.0.1 --port 32313 --model /mnt/Data/austin/hf_models/opt-1.3b \
-#   --prefill-data-parallel-size 2 --prefill-devices "['pc-3090','pc-4090']" \
-#   --decoding-pipeline-parallel-size 4 --decoding-devices "['jetson-64g-1','jetson-16g-2','jetson-16g-3','jetson-8g-2']" \
-#   --decoding-pipeline-distribution "[9,6,6,3]" --global-schedule-policy hpld --auto-batchsize
-# ```
+'''
+python -m adaptsplit.api_server.adaptsplit_api_server \
+  --host 127.0.0.1 --port 32313 --model /mnt/Data/austin/hf_models/Llama-2-7b-chat-hf \
+  --prefill-data-parallel-size 2 --prefill-devices "['pc-3090','pc-4090']" \
+  --decoding-pipeline-parallel-size 4 --decoding-devices "['jetson-64g-1','jetson-16g-2','jetson-16g-3','jetson-8g-2']" \
+  --decoding-pipeline-distribution "[14,8,8,2]" --global-schedule-policy random --auto-batchsize
+'''
 #
 # 上面手动指定了层数，并让所有请求都在 PC 做 prefill，再把 KV 传到 Jetson 继续生成。
 # 用这条命令可以先跳过预测器和 PPO 的训练。后面想分别测试这两个功能，改终端 A 的参数即可。
@@ -26,12 +28,14 @@
 #    也可加 --agent-outputs-dir 指定权重目录。如果只想试 PPO，可以保留手动分层。
 #
 # 终端 A 出现 “Engine ready to accept requests.” 后，在终端 B 发请求。
-# ```
-# python examples/smoke_online.py --port 32313 --num-requests 6 --request-rate 1 --max-tokens 16
-# ```
+'''
+python examples/smoke_online.py --port 32313 --num-requests 16 --request-rate 1 --max-tokens 16 --power
+'''
 # 这里平均每秒发 1 条，前一条还在生成时就可以发下一条。每条的输入、输出、路线和延迟都会写进 JSON。
-# 默认文件在当前目录的 outputs/smoke_online/。要指定文件名，可加 --output /tmp/adaptsplit-online.json。
-# 如果还想看各设备的平均功耗，在客户端命令末尾加 --power，需要实验环境的功耗监控已上线。
+# 默认文件在当前目录的 examples/outputs/smoke_online/。要指定文件名，可加 --output /tmp/adaptsplit-online.json。
+# --power 查询从第一条请求发出到最后一个 token 生成之间的实测功耗，需重启更新后的 API 服务。
+# 目前这批设备的监控每 15 秒采一次。测试太短时可能没有采样点，可增加 --num-requests。
+# 日志中 summary.power_samples_w 每一项是 [Unix 时间戳, 功率 W]，可与 Grafana 的原始数据逐条对照。
 # 想测另一种策略，在 A 按 Ctrl+C，改 --global-schedule-policy 后重启，再跑同一条客户端命令。
 # random、hphd、hpld、lpld、splitwise、dopd 都可以直接试。后两种默认用适合短请求的示例参数，
 # 正式对比时用 --baseline-config 指定自己选好的 JSON 参数文件。
@@ -68,6 +72,7 @@ async def send_request(session, url, index, args, policy):
             if response.status != 200:
                 raise ValueError(f"HTTP {response.status}　{await response.text()}")
             body = await response.json()
+            row["received_at"] = time.time()
         ts = body["timestamps"]
         count = len(ts)
         row.update(request_id=body["request_id"], route=body["route"], input_tokens=body["input_tokens"],
@@ -78,9 +83,10 @@ async def send_request(session, url, index, args, policy):
         if policy in ("hphd", "hpld", "lpld") and row["route"] != policy:
             raise ValueError(f"服务设置的路线是 {policy}，实际走了 {row['route']}")
         # sent_at 和服务端的 token 时间戳都是 Unix 时间。跨机运行时两台机器需要对时。
-        if (any(not math.isfinite(t) for t in ts) or ts[0] < row["sent_at"] or ts[-1] > time.time()
+        if (any(not math.isfinite(t) for t in ts) or ts[0] < row["sent_at"] or ts[-1] > row["received_at"]
                 or any(b < a for a, b in zip(ts, ts[1:]))):
             raise ValueError("token 时间戳顺序异常，请检查客户端与服务端的时钟")
+        row["last_token_at"] = ts[-1]
         row["ttft_ms"] = (ts[0] - row["sent_at"]) * 1000
         # 只生成一个 token 的请求没有后续 token 间隔，汇总 TPOT 时跳过。
         row["tpot_ms"] = (ts[-1] - ts[0]) * 1000 / (count - 1) if count > 1 else None
@@ -97,6 +103,32 @@ async def send_request(session, url, index, args, policy):
     return row
 
 
+def local_time(timestamp):
+    return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="milliseconds")
+
+
+async def collect_power(session, url, service, summary):
+    if summary["failed"]:
+        raise ValueError("有请求失败，无法确认全部请求的推理结束时间，本轮跳过功耗统计。")
+    window = dict(start=summary["wall_start"], end=summary["wall_end"], include_samples=True)
+    async with session.post(url + "/summary", json=window) as response:
+        response.raise_for_status()
+        power = await response.json()
+    if "power_samples_w" not in power:
+        raise ValueError("当前 /summary 只返回均值，请重启更新后的 AdaptSplit API 服务。")
+    summary["power_samples_w"] = power["power_samples_w"]
+    summary["average_power_w"] = power["average_power_w"]
+    # PC 取 GPU 0，Jetson 取整块板的功率。
+    devices = service["prefill_devices"] + service["decoding_devices"]
+    channels = {d + "-0" if d.startswith("pc-") else d for d in devices}
+    for channel, samples in summary["power_samples_w"].items():
+        print(f"{channel}　{len(samples)} 个实测点，首末采样时间 "
+              f"{local_time(samples[0][0])} 至 {local_time(samples[-1][0])}")
+    missing = channels - summary["power_samples_w"].keys()
+    if missing:
+        raise ValueError(f"推理区间内没有这些设备的采样点，请检查监控或延长测试时间　{', '.join(sorted(missing))}")
+
+
 async def run(args):
     url = f"http://{args.host}:{args.port}"
     timeout = aiohttp.ClientTimeout(total=args.timeout)
@@ -109,7 +141,6 @@ async def run(args):
         rng = random.Random(args.seed)
         tasks = []
         start = time.perf_counter()
-        wall_start = time.time()
         next_send = start
         for index in range(args.num_requests):
             if index:
@@ -118,35 +149,40 @@ async def run(args):
             tasks.append(asyncio.create_task(send_request(session, url, index, args, service["policy"])))
         rows = await asyncio.gather(*tasks)
         elapsed = time.perf_counter() - start
-        wall_end = time.time()
         ok = [r for r in rows if r["ok"]]
         summary = dict(sent=len(rows), succeeded=len(ok), failed=len(rows) - len(ok), elapsed_s=elapsed,
                        requests_s=len(ok) / elapsed, output_tokens_s=sum(r["output_tokens"] for r in ok) / elapsed)
+        # gather 按提交顺序返回。最后发出的请求可能先完成，要比较所有请求的末 token 时间。
+        wall_start = min(r["sent_at"] for r in rows)
+        last_sent = max(r["sent_at"] for r in rows)
+        summary.update(wall_start=wall_start, last_sent_at=last_sent)
+        print(f"第一条请求发出　{local_time(wall_start)}\n最后一条请求发出　{local_time(last_sent)}")
+        if not summary["failed"]:
+            last = max(rows, key=lambda r: r["last_token_at"])
+            wall_end = last["last_token_at"]
+            received = max(r["received_at"] for r in rows)
+            summary.update(wall_end=wall_end, last_finished_index=last["index"],
+                           last_received_at=received, inference_s=wall_end - wall_start)
+            print(f"最后一个 token 生成　{local_time(wall_end)}（请求 {last['index']}）\n"
+                  f"最后一个响应收完　{local_time(received)}\n"
+                  f"推理区间　{wall_start:.6f} 至 {wall_end:.6f}，共 {wall_end - wall_start:.3f} 秒")
         for field in ("ttft_ms", "tpot_ms", "latency_ms"):
             values = [r[field] for r in ok if r[field] is not None]
             summary[field] = {f"p{p}": float(np.percentile(values, p)) for p in (50, 95)} if values else {}
         if args.power:
             try:
-                async with session.post(url + "/summary", json=dict(start=wall_start, end=wall_end)) as response:
-                    response.raise_for_status()
-                    summary["average_power_w"] = await response.json()
-                    # sort_power_data 在 PC 的节点名后面加了 GPU 编号，实验使用 GPU 0。
-                    devices = service["prefill_devices"] + service["decoding_devices"]
-                    channels = {d + "-0" if d.startswith("pc-") else d for d in devices}
-                    missing = channels - summary["average_power_w"].keys()
-                    if missing:
-                        raise ValueError(f"监控缺少设备的功耗数据　{', '.join(sorted(missing))}")
+                await collect_power(session, url, service, summary)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
                 summary["power_error"] = str(exc) or type(exc).__name__
 
-    path = args.output or Path("outputs/smoke_online") / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
+    path = args.output or Path("examples/outputs/smoke_online") / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".json")
     path.parent.mkdir(parents=True, exist_ok=True)
     report = dict(service=service, client=vars(args), summary=summary, requests=rows)
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
     print(f"\n成功 {len(ok)} 条，失败 {summary['failed']} 条，总耗时 {elapsed:.2f} 秒。"
           f"每秒完成 {summary['requests_s']:.2f} 条，每秒生成 {summary['output_tokens_s']:.2f} 个 token。")
-    for field, label in (("ttft_ms", "首个 token 延迟"), ("tpot_ms", "后续 token 平均间隔"),
-                         ("latency_ms", "整条请求耗时")):
+    for field, label in (("ttft_ms", "TTFT"), ("tpot_ms", "TPOT"),
+                         ("latency_ms", "E2E")):
         if summary[field]:
             print(f"{label}　P50 {summary[field]['p50']:.1f} ms，P95 {summary[field]['p95']:.1f} ms")
     if args.power:
