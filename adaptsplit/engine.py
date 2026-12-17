@@ -27,7 +27,7 @@ from adaptsplit.request import (
 )
 from adaptsplit.tokenizer import get_tokenizer
 from adaptsplit.utils import Counter, Policy
-from adaptsplit.worker import kv_budget
+from adaptsplit.worker import converted_weights, kv_budget, release_weight_pages
 from adaptsplit.single_stage_engine import (
     StepOutput,
     PrefillStageLLMEngine,
@@ -49,7 +49,9 @@ import os
 
 
 @ray.remote(num_gpus=1)
-def resource_inspect():
+def resource_inspect(reclaim_model=None):
+    if reclaim_model:
+        release_weight_pages(converted_weights(reclaim_model), "before partition search")
     # GPU Overall Inspect
     import pycuda.driver as cuda
     cuda.init()
@@ -331,9 +333,12 @@ class LLMEngine:
         for node_id, device in self.device_map.items():
             if requested is not None and device not in requested:
                 continue
+            # Automatic partition search runs before the model workers exist.
+            reclaim = (requested is not None and device.startswith("jetson-")
+                       and self.cache_config.release_weight_pages and not self.model_config.use_dummy_weights)
             future = resource_inspect.options(
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
-            ).remote()
+            ).remote(self.model_config.model if reclaim else None)
             futures.append((node_id, future))
         for node_id, future in futures:
             self.node_resources[node_id] = ray.get(future)

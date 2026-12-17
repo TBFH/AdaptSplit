@@ -17,7 +17,7 @@ python -m adaptsplit.api_server.adaptsplit_api_server \
   --host 127.0.0.1 --port 32313 --model /mnt/Data/austin/hf_models/Llama-2-7b-chat-hf \
   --prefill-data-parallel-size 2 --prefill-devices "['pc-3090','pc-4090']" \
   --decoding-pipeline-parallel-size 4 --decoding-devices "['jetson-64g-1','jetson-16g-2','jetson-16g-3','jetson-8g-2']" \
-  --decoding-pipeline-distribution "[14,8,8,2]" --global-schedule-policy random --auto-batchsize --gpu-memory-utilization 0.7
+  --decoding-pipeline-distribution "[14,8,8,2]" --global-schedule-policy random --auto-batchsize --gpu-memory-utilization 0.8
 '''
 #
 # 上面手动指定了层数，并让所有请求都在 PC 做 prefill，再把 KV 传到 Jetson 继续生成。
