@@ -275,15 +275,20 @@ class SingleStageLLMEngine(ABC):
             gpu_blocks.append(gpu_block)
             outlogs += f"{node_name}: \n"
             outlogs += f"\t Node ID: {result['node_id']} \n"
-            outlogs += f"\t VRAM Available: {((available_vram) / (1024**3)):.2f} GB \n"
+            outlogs += f"\t VRAM Available: {((available_vram) / (1024**3)):.2f} GiB \n"
             outlogs += f"\t VRAM Utilization Constraint: {self.cache_config.gpu_memory_utilization * 100}% \n"
-            outlogs += f"\t VRAM for Model: {((model_vram) / (1024**3)):.2f} GB \n"
-            outlogs += f"\t VRAM for KVCache: {((kvcache_vram) / (1024**3)):.2f} GB \n"
+            outlogs += f"\t Estimated model size: {((model_vram) / (1024**3)):.2f} GiB \n"
+            outlogs += f"\t Free after load: {result['free_after_load'] / 2**30:.2f} GiB \n"
+            outlogs += f"\t Runtime reserve: {result['reserve'] / 2**30:.2f} GiB \n"
+            outlogs += f"\t KV cache budget: {((kvcache_vram) / (1024**3)):.2f} GiB \n"
             outlogs += f"\t Num Blocks for KVCache: {gpu_block} \n"
             outlogs += f"\t Num Layers Loaded: {result['num_layers']} \n"
         print(outlogs)
 
         num_gpu_blocks = min(gpu_blocks)
+        if num_gpu_blocks < 1:
+            raise RuntimeError("No KV blocks fit after loading weights and reserving runtime memory. "
+                               "Check the per-worker memory report and layer distribution.")
         num_cpu_blocks = 1  # Do not set to 0 to avoid division by 0
         logger.info(f"Profiling result: num_gpu_blocks: {num_gpu_blocks}, num_cpu_blocks: {num_cpu_blocks}")
         
@@ -676,6 +681,19 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
         
         print(f"\033[1;35m migration_pairs: {self.migration_pairs} \033[0m")
         
+    @staticmethod
+    async def _transfer_chunks(pairs, source, target):
+        # Keep only one wave in flight. For eight Llama-2 layers and block size
+        # 16, eight blocks contain 16 MiB of K/V, independent of prompt length.
+        chunk = 8
+        for start in range(0, len(source), chunk):
+            handles = []
+            for src, dst, src_layers, dst_layers in pairs:
+                payload = src.send_kvcache.remote(source[start:start + chunk], src_layers)
+                handles.append(dst.receive_kvcache.remote(
+                    target[start:start + chunk], dst_layers, payload))
+            await asyncio.gather(*handles)
+
     async def _migrate_blocks(
         self,
         migrating_req: MigratingRequest
@@ -715,13 +733,7 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
 
         # 仅支持流水线并行，不支持张量并行
         # 重叠分层间进行KVCache传输
-        handles = []
-        for prefill_worker, decode_worker, prefill_bound, decode_bound in self.migration_pairs[prefill_idx]:
-            remote_prefill_kvcache = prefill_worker.send_kvcache.remote(migrating_req.block_indexes, prefill_bound)
-            handle = decode_worker.receive_kvcache.remote(target_block_indexes, decode_bound, remote_prefill_kvcache)
-            handles.append(handle)
-        await asyncio.gather(*handles)
-
+        await self._transfer_chunks(self.migration_pairs[prefill_idx], migrating_req.block_indexes, target_block_indexes)
 
         self.engine_on_new_lifetime_event_callback(
             migrating_req.req.request_id,

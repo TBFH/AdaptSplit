@@ -145,7 +145,8 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         self.engine_migrate_block_callback = engine_migrate_block_callback
 
         self.gpu_blocks = block_manager.max_num_gpu_blocks
-        self.req_len_history = []
+        self.finished_tokens = 0
+        self.finished_requests = 0
         self.sum_finished_req = 0
         self.init_batch_size = self.sched_config.max_batch_size
 
@@ -217,7 +218,8 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         print(f"\033[92m [decoding_stage_scheduler] max_batch_size updated to {self.sched_config.max_batch_size} \033[0m")
 
     def reset_batchsize_counter(self):
-        self.req_len_history.clear()
+        self.finished_tokens = 0
+        self.finished_requests = 0
         self.sum_finished_req = 0
         self.sched_config.max_batch_size = self.init_batch_size
 
@@ -291,11 +293,12 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
 
         if self.extra_configs.auto_batchsize:
             for req in finished_reqs:
-                self.req_len_history.append(req.get_input_len() + req.get_output_len())
+                self.finished_tokens += req.get_input_len() + req.get_output_len()
+            self.finished_requests += len(finished_reqs)
             self.sum_finished_req += len(finished_reqs)
             if self.sum_finished_req >= UPDATE_FREQUENCY:
                 self.sum_finished_req = self.sum_finished_req % UPDATE_FREQUENCY
-                avg_req_len = int(sum(self.req_len_history) / len(self.req_len_history))
+                avg_req_len = self.finished_tokens // self.finished_requests
                 self._update_max_batch_size(avg_req_len)
 
         return finished_reqs

@@ -27,6 +27,7 @@ from adaptsplit.request import (
 )
 from adaptsplit.tokenizer import get_tokenizer
 from adaptsplit.utils import Counter, Policy
+from adaptsplit.worker import kv_budget
 from adaptsplit.single_stage_engine import (
     StepOutput,
     PrefillStageLLMEngine,
@@ -286,48 +287,41 @@ class LLMEngine:
         
         self.engine_initialized = False
 
-    def _cal_nlayer_range(
-        self
-    ) -> List[Tuple[int, int]]:
-        tmp_pc = ParallelConfig(pipeline_parallel_size=self.model_config.hf_config.num_hidden_layers)
-        single_layer_size_in_bytes = self.model_config.get_model_size_in_bytes(tmp_pc)
-        device_map_rvt = {v:k for k,v in self.device_map.items()}   # node_name -> node_id
+    def _partition_blocks(self, device: str, layers: int) -> int:
+        # Use the same reserve as the worker. Before loading, only the model
+        # estimate is available. Embeddings are counted once per stage.
+        node = next(node for node, name in self.device_map.items() if name == device)
+        free = int(self.node_resources[node]["Free_VRAM"] * 2**20)
+        pc = ParallelConfig(pipeline_distribution=[layers],
+                            tensor_parallel_size=self.disagg_parallel_config.decoding.tensor_parallel_size)
+        model_bytes = self.model_config.get_model_size_in_bytes(pc)
+        block_bytes = (2 * layers * self.model_config.get_num_heads(pc)
+                       * self.model_config.get_head_size() * self.cache_config.block_size
+                       * self.model_config.get_dtype_size())
+        blocks, _ = kv_budget(free, free, model_bytes, self.cache_config.gpu_memory_utilization, block_bytes)
+        return blocks
+
+    def _cal_nlayer_range(self) -> List[Tuple[int, int]]:
         ranges = []
+        # A candidate must fit a full request and one typical request per stage.
+        required = max(self.cache_config.max_num_blocks_per_req,
+                       math.ceil(256 / self.cache_config.block_size) * len(self.decoding_devices))
         for device in self.decoding_devices:
-            available_vram_in_bytes = self.node_resources[device_map_rvt[device]]["Total_VRAM"] * (1024 ** 2) * self.cache_config.gpu_memory_utilization
-            ranges.append((1, min(self.model_config.hf_config.num_hidden_layers, int(available_vram_in_bytes // single_layer_size_in_bytes))))
+            limit = 0
+            for layers in range(1, self.model_config.get_num_layers() + 1):
+                if self._partition_blocks(device, layers) < required:
+                    break
+                limit = layers
+            if not limit:
+                raise RuntimeError(f"{device} cannot fit one layer with {required} KV blocks")
+            ranges.append((1, limit))
         return ranges
 
-    def _max_batch_size_callback(
-        self,
-        partition_scheme: List[int],
-        assumed_req_len: int = 256
-    ) -> int:
-        def get_block_size_in_bytes(num_layers: int) -> float:
-            num_heads = self.model_config.get_num_heads()
-            head_dim = self.model_config.get_head_size()
-            key_cache_size = num_layers * num_heads * self.cache_config.block_size * head_dim
-            dtype_size = self.model_config.get_dtype_size()
-            return key_cache_size * 2 * dtype_size
-        
-        tmp_pc = ParallelConfig(pipeline_parallel_size=self.model_config.hf_config.num_hidden_layers)
-        single_layer_size_in_bytes = self.model_config.get_model_size_in_bytes(tmp_pc)
-        device_map_rvt = {v:k for k,v in self.device_map.items()}   # node_name -> node_id
-
-        gpu_blocks = []
-        for idx, device in enumerate(self.decoding_devices):
-            available_vram_in_bytes = self.node_resources[device_map_rvt[device]]["Total_VRAM"] * (1024 ** 2) * self.cache_config.gpu_memory_utilization
-            peak_runtime_memory = single_layer_size_in_bytes * partition_scheme[idx] + available_vram_in_bytes * 0.001
-            block_size_in_bytes = get_block_size_in_bytes(partition_scheme[idx])
-            num_gpu_blocks = int((available_vram_in_bytes - peak_runtime_memory) // block_size_in_bytes)
-            gpu_blocks.append(num_gpu_blocks)
-        
-        num_gpu_blocks = min(gpu_blocks)
-        block_per_req = math.ceil(assumed_req_len / self.cache_config.block_size)
-        max_pipeline_req = num_gpu_blocks // block_per_req
-        max_batch_size = max_pipeline_req // self.disagg_parallel_config.decoding.pipeline_parallel_size
-        return int(max_batch_size)
-
+    def _max_batch_size_callback(self, partition_scheme: List[int], assumed_req_len: int = 256) -> int:
+        blocks = min(self._partition_blocks(device, layers)
+                     for device, layers in zip(self.decoding_devices, partition_scheme))
+        per_request = math.ceil(assumed_req_len / self.cache_config.block_size)
+        return blocks // per_request // len(self.decoding_devices)
 
     def _init_inspect(self):
         requested = None

@@ -17,7 +17,7 @@ python -m adaptsplit.api_server.adaptsplit_api_server \
   --host 127.0.0.1 --port 32313 --model /mnt/Data/austin/hf_models/Llama-2-7b-chat-hf \
   --prefill-data-parallel-size 2 --prefill-devices "['pc-3090','pc-4090']" \
   --decoding-pipeline-parallel-size 4 --decoding-devices "['jetson-64g-1','jetson-16g-2','jetson-16g-3','jetson-8g-2']" \
-  --decoding-pipeline-distribution "[14,8,8,2]" --global-schedule-policy random --auto-batchsize
+  --decoding-pipeline-distribution "[14,8,8,2]" --global-schedule-policy random --auto-batchsize --gpu-memory-utilization 0.7
 '''
 #
 # 上面手动指定了层数，并让所有请求都在 PC 做 prefill，再把 KV 传到 Jetson 继续生成。
@@ -29,7 +29,7 @@ python -m adaptsplit.api_server.adaptsplit_api_server \
 #
 # 终端 A 出现 “Engine ready to accept requests.” 后，在终端 B 发请求。
 '''
-python examples/smoke_online.py --port 32313 --num-requests 16 --request-rate 1 --max-tokens 16 --power
+python examples/smoke_online.py --port 32313 --num-requests 64 --request-rate 1 --max-tokens 16 --power
 '''
 # 这里平均每秒发 1 条，前一条还在生成时就可以发下一条。每条的输入、输出、路线和延迟都会写进 JSON。
 # 默认文件在当前目录的 examples/outputs/smoke_online/。要指定文件名，可加 --output /tmp/adaptsplit-online.json。
