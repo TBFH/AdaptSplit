@@ -2,6 +2,7 @@
 Adapted from https://github.com/vllm/worker/worker.py
 """
 import copy
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import time
@@ -89,7 +90,10 @@ def kv_budget(initial, free, estimate, utilization, block_bytes):
     budget = min(initial - estimate, free) - reserve
     return max(0, int(budget // block_bytes)), int(reserve)
 
-@ray.remote(num_cpus=0, num_gpus=1)
+# Out-of-order dependency resolution lets step run while an incoming KV object
+# is still on the network. Each group executes only one method at a time.
+@ray.remote(num_cpus=0, num_gpus=1, max_concurrency=2,
+            concurrency_groups={"compute": 1, "kv": 1})
 class ParaWorker:
     """A worker class that executes (a partition of) the model on a GPU.
 
@@ -132,6 +136,7 @@ class ParaWorker:
         self.k_swap = None
         self.v_swap = None
         # CUDA streams for swapping in and out
+        self.kv_stream = torch.cuda.Stream(device=self.device)
         self.swap_in_stream = torch.cuda.Stream()
         self.swap_out_stream = torch.cuda.Stream()
         # The swap_event_table, refer to block_manager.py for more details
@@ -156,10 +161,7 @@ class ParaWorker:
         self.init_resources = self.resource_inspect()
 
     def ready(self):
-        """
-        Ray functions queue inside one single actor to be executed in order.
-        If ready is called, the actor is ready.
-        """
+        """Report completion of actor construction before model initialization."""
         logger.info(f"Worker {self.stage}.#{self.worker_id} created on host {socket.gethostname()} and gpu #{self.gpu_id}")
         pass
     
@@ -182,6 +184,7 @@ class ParaWorker:
             "Num_Layers": self.model_config.get_num_layers(self.parallel_config),
         }
 
+    @ray.method(concurrency_group="compute")
     def init_model(self):
         # Initialize the model.
         set_random_seed(self.model_config.seed)
@@ -200,6 +203,7 @@ class ParaWorker:
             release_weight_pages(path, "after load")
         logger.info(f"(worker {self.stage}.#{self.worker_id}) model {self.model_config.model} loaded")
 
+    @ray.method(concurrency_group="compute")
     def init_kvcache_and_swap(self, num_gpu_blocks, num_cpu_blocks):
         """
         Allocate the K/V cache and swap.
@@ -295,6 +299,7 @@ class ParaWorker:
             f"{_memory_snapshot()}"
         )
 
+    @ray.method(concurrency_group="compute")
     def step(
         self,
         request_ids: List[int],
@@ -365,6 +370,7 @@ class ParaWorker:
         self._log_memory(tokens)
         return generated_tokens_ids, outgoing
     
+    @ray.method(concurrency_group="compute")
     def get_execution_times(self) -> List[float]:
         res = copy.deepcopy(self.execution_time)
         self.execution_time.clear()
@@ -387,22 +393,31 @@ class ParaWorker:
             print(f"Record Failed: {e}")
             return False
     
+    @ray.method(concurrency_group="kv")
     def send_kvcache(
         self,
         source_block_indexes: List[int],
         layer_bound: Tuple[int, int]
     ):
-        # A single CPU storage per chunk keeps Ray from reconstructing a list
-        # of CUDA tensors on the destination before receive_kvcache can run.
         layers, heads = slice(*layer_bound), slice(None)
         shape = self.k_cache[0, layers, heads].shape
-        packed = torch.empty((2, len(source_block_indexes), *shape),
-                             device="cpu", dtype=self.k_cache.dtype)
-        for i, block in enumerate(source_block_indexes):
-            packed[0, i].copy_(self.k_cache[block, layers, heads])
-            packed[1, i].copy_(self.v_cache[block, layers, heads])
-        return packed
+        cuda = self.k_cache.is_cuda
+        packed = torch.empty((2, len(source_block_indexes), *shape), dtype=self.k_cache.dtype,
+                             device="cpu", pin_memory=cuda)
+        # The prefill forward has returned. Order DMA after its CUDA writes and
+        # synchronize once per chunk, before Ray can read the host buffer.
+        with torch.cuda.stream(self.kv_stream) if cuda else nullcontext():
+            if cuda:
+                self.kv_stream.wait_stream(torch.cuda.default_stream(self.device))
+            for i, block in enumerate(source_block_indexes):
+                packed[0, i].copy_(self.k_cache[block, layers, heads], non_blocking=True)
+                packed[1, i].copy_(self.v_cache[block, layers, heads], non_blocking=True)
+            if cuda:
+                self.kv_stream.synchronize()
+        # Ray's NumPy path avoids unpickling an additional CPU PyTorch storage.
+        return packed.numpy()
 
+    @ray.method(concurrency_group="kv")
     def receive_kvcache(
         self,
         target_block_indexes: List[int],
@@ -410,11 +425,29 @@ class ParaWorker:
         remote_prefill_kvcache
     ):
         layers, heads = slice(*layer_bound), slice(None)
-        for i, block in enumerate(target_block_indexes):
-            self.k_cache[block, layers, heads].copy_(remote_prefill_kvcache[0, i])
-            self.v_cache[block, layers, heads].copy_(remote_prefill_kvcache[1, i])
+        # Ray owns the read-only NumPy buffer. Only ever read from this view.
+        packed = torch.from_numpy(remote_prefill_kvcache)
+        cuda = self.k_cache.is_cuda
+        with torch.cuda.stream(self.kv_stream) if cuda else nullcontext():
+            # Coalesce consecutive blocks when the entire local layer/head range
+            # is covered. Partial ranges must not overwrite other pipeline slices.
+            full = self.k_cache.shape[1:] == packed.shape[2:]
+            i = 0
+            while i < len(target_block_indexes):
+                block = target_block_indexes[i]
+                end = i + 1
+                while (full and end < len(target_block_indexes)
+                       and target_block_indexes[end] == block + end - i):
+                    end += 1
+                dest = slice(block, block + end - i)
+                self.k_cache[dest, layers, heads].copy_(packed[0, i:end], non_blocking=True)
+                self.v_cache[dest, layers, heads].copy_(packed[1, i:end], non_blocking=True)
+                i = end
+            if cuda:
+                self.kv_stream.synchronize()
         return True
 
+    @ray.method(concurrency_group="compute")
     def swap_blocks(
         self,
         request_ids: List[int],
@@ -468,23 +501,27 @@ class ParaWorker:
                 self.v_swap,
             )
 
+    @ray.method(concurrency_group="compute")
     def clear_request_resource(self, request_id: int):
         """Clear the resources associated with the request."""
         """This is called by LLMEngine when a request is finished or aborted"""
         # Clear the swap event table
         self.swap_event_table.pop(request_id, None)
 
+    @ray.method(concurrency_group="compute")
     def clear_request_resource_batched(self, requests: List[Request]):
         """Clear the resources associated with the requests."""
         for request in requests:
             self.clear_request_resource(request.request_id)
 
+    @ray.method(concurrency_group="compute")
     def wait_for_all_swap_in(self):
         """Wait for all swap in to finish"""
         if self.latest_swap_in_event is not None:
             self.latest_swap_in_event.synchronize()
             self.latest_swap_in_event = None
 
+    @ray.method(concurrency_group="compute")
     def wait_for_all_swap_out(self):
         """Wait for all swap out to finish"""
         if self.latest_swap_out_event is not None:

@@ -229,6 +229,8 @@ class AsyncLLM:
                 block_size=args.block_size,
                 max_num_blocks_per_req=args.max_num_blocks_per_req,
                 gpu_memory_utilization=args.gpu_memory_utilization,
+                kv_migration_chunk_blocks=args.kv_migration_chunk_blocks,
+                kv_migration_window=args.kv_migration_window,
                 cpu_swap_space=args.swap_space
             ),
             prefill_sched_config=PrefillStageSchedConfig(

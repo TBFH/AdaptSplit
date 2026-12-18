@@ -676,6 +676,10 @@ def add_engine_cli_args(parser: argparse.ArgumentParser):
     
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--max-num-blocks-per-req", type=int, default=256)
+    parser.add_argument("--kv-migration-chunk-blocks", type=int, default=32,
+                        help="Maximum KV blocks per Ray transfer (default 32)")
+    parser.add_argument("--kv-migration-window", type=int, default=2,
+                        help="Maximum concurrent chunks per source/destination pair (default 2)")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--swap-space", type=int, default=1)
     

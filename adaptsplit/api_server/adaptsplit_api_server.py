@@ -152,7 +152,10 @@ async def experiment():
     core = engine.engine
     scheduler = core.global_scheduler
     return {
-        "backend": "adaptsplit", "tsc_stream": True, "model": core.model_config.model.split("/")[-1],
+        "backend": "adaptsplit", "tsc_stream": True,
+        "kv_migration_chunk_blocks": core.cache_config.kv_migration_chunk_blocks,
+        "kv_migration_window": core.cache_config.kv_migration_window,
+        "model": core.model_config.model.split("/")[-1],
         "policy": scheduler.global_schedule_policy, "settings": core.extra_configs.baseline_config,
         "prefill_devices": core.prefill_devices, "decoding_devices": core.decoding_devices,
         "layers": engine.get_decoding_distribution(), "dtype": core.model_config.dtype,

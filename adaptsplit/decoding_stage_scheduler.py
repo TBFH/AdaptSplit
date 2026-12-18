@@ -130,6 +130,7 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         # and its block are still on the prefill stage engine's side), then it will be put
         # into the unaccepted queue.
         self.unaccepted_queue: List[MigratingRequest] = []
+        self.migrating_blocks = 0
         # If the current batch is full, the requests will be put into the waiting queue.
         self.waiting_queue: List[Request] = []
         # If one request was in batch_queues before, but swapped out, it will be put into the swapped queue.
@@ -253,7 +254,7 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
                 for req in self.waiting_queue if req.policy == Policy.HPLD and req.request_id != request.request_id
             ]) 
             + self._get_block_needed(request.get_input_len() + request.get_output_len())
-            <= self.block_manager.max_num_gpu_blocks
+            <= self.block_manager.max_num_gpu_blocks - self.migrating_blocks
         )
     
     # Add Prefill Requests
@@ -367,7 +368,13 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
             migrating_req = self.unaccepted_queue[0]
             if should_accept(migrating_req):
                 self.unaccepted_queue.pop(0)
-                await self.engine_migrate_block_callback(migrating_req)
+                # The destination blocks are reserved but the request must not
+                # enter a runnable batch until all its chunks have landed.
+                self.migrating_blocks = len(migrating_req.block_indexes)
+                try:
+                    await self.engine_migrate_block_callback(migrating_req)
+                finally:
+                    self.migrating_blocks = 0
                 self.waiting_queue.append(migrating_req.req)
             else:
                 break

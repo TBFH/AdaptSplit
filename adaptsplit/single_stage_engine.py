@@ -682,17 +682,20 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
         print(f"\033[1;35m migration_pairs: {self.migration_pairs} \033[0m")
         
     @staticmethod
-    async def _transfer_chunks(pairs, source, target):
-        # Keep only one wave in flight. For eight Llama-2 layers and block size
-        # 16, eight blocks contain 16 MiB of K/V, independent of prompt length.
-        chunk = 8
-        for start in range(0, len(source), chunk):
-            handles = []
-            for src, dst, src_layers, dst_layers in pairs:
-                payload = src.send_kvcache.remote(source[start:start + chunk], src_layers)
-                handles.append(dst.receive_kvcache.remote(
-                    target[start:start + chunk], dst_layers, payload))
-            await asyncio.gather(*handles)
+    async def _transfer_chunks(pairs, source, target, chunk, window):
+        # Each pair advances independently. A slow stage never holds up the next
+        # chunk for the other stages. Lanes own disjoint slices of the block table.
+        async def transfer_lane(pair, offset):
+            src, dst, src_layers, dst_layers = pair
+            for start in range(offset, len(source), chunk * window):
+                indices = slice(start, start + chunk)
+                payload = src.send_kvcache.remote(source[indices], src_layers)
+                ack = dst.receive_kvcache.remote(target[indices], dst_layers, payload)
+                del payload
+                await ack
+
+        offsets = range(0, min(len(source), chunk * window), chunk)
+        await asyncio.gather(*(transfer_lane(pair, offset) for offset in offsets for pair in pairs))
 
     async def _migrate_blocks(
         self,
@@ -733,7 +736,9 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
 
         # 仅支持流水线并行，不支持张量并行
         # 重叠分层间进行KVCache传输
-        await self._transfer_chunks(self.migration_pairs[prefill_idx], migrating_req.block_indexes, target_block_indexes)
+        await self._transfer_chunks(self.migration_pairs[prefill_idx], migrating_req.block_indexes,
+                                    target_block_indexes, self.cache_config.kv_migration_chunk_blocks,
+                                    self.cache_config.kv_migration_window)
 
         self.engine_on_new_lifetime_event_callback(
             migrating_req.req.request_id,
@@ -751,7 +756,6 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
         """
 
         # pick next batch from scheduler
-        # this may trigger migration if some requests are still at prefill stage
         # this may trigger swap_in if some requests have been swapped out to CPU
         # this may also trigger swap_out if GPU blocks are not enough
         batched_requests = self.scheduler.get_next_batch()
@@ -878,30 +882,41 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                 finished_reqs = self.scheduler.pop_finished_requests()
 
                 # free blocks for finished requests
-                self.block_manager.free_blocks_batched(finished_reqs)
-                self._remote_call_all_workers_async(
-                    "clear_request_resource_batched", finished_reqs
-                )
+                if finished_reqs:
+                    self.block_manager.free_blocks_batched(finished_reqs)
+                    self._remote_call_all_workers_async(
+                        "clear_request_resource_batched", finished_reqs
+                    )
 
                 # pop the finished batch
                 self.batches_in_pipeline.pop(0)
                 self.batches_ret_futures.pop(0)
 
-        # proactive request migraion
-        await self.scheduler.post_process()
-    
+    async def _migration_loop(self, ready):
+        # One request owns the transfer window. post_process admits it to the
+        # decode queue only after all destinations have acknowledged their writes.
+        while True:
+            await ready.wait()
+            ready.clear()
+            await self.scheduler.post_process()
+
     async def start_event_loop(self):
+        migration_ready = asyncio.Event()
+
         async def event_loop1():
             # Event loop 1. Add migrating request to the scheduler
             while True:
                 migrating_req = await self.bridge_queue.get()
                 await self.scheduler.add_request(migrating_req)
                 self.bridge_queue.task_done()
+                migration_ready.set()
         
         async def event_loop2():
             # Event loop 2. Run step()
             while True:
                 await self._step()
+                if self.scheduler.unaccepted_queue:
+                    migration_ready.set()
                 await asyncio.sleep(SLEEP_IN_EACH_EVENT_LOOP)
         
         async def event_loop3():
@@ -910,7 +925,8 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                 self.print_engine_status()
                 await asyncio.sleep(PRINT_STATUS_INTERVAL)
                 
-        await asyncio.gather(event_loop1(), event_loop2(), event_loop3())
+        await asyncio.gather(event_loop1(), event_loop2(), event_loop3(),
+                             self._migration_loop(migration_ready))
     
     def print_engine_status(self):
         if self.extra_configs.print_log:

@@ -15,6 +15,8 @@ class CacheConfig:
         max_num_blocks_per_req: Maximum number of blocks each request can have.
         gpu_memory_utilization: The maximum percentage of GPU memory that can be used.
         cpu_swap_space: The maximum CPU swap space in bytes that can be used.
+        kv_migration_chunk_blocks: Maximum KV blocks packed into one Ray object.
+        kv_migration_window: Maximum outstanding transfers per worker pair.
     """
 
     def __init__(
@@ -23,7 +25,13 @@ class CacheConfig:
         max_num_blocks_per_req: int,
         gpu_memory_utilization: int = 0.9,
         cpu_swap_space: int = 0,
+        kv_migration_chunk_blocks: int = 32,
+        kv_migration_window: int = 2,
     ):
+        if kv_migration_chunk_blocks < 1 or kv_migration_window < 1:
+            raise ValueError("KV migration chunk size and window must both be positive")
+        self.kv_migration_chunk_blocks = kv_migration_chunk_blocks
+        self.kv_migration_window = kv_migration_window
         self.block_size = block_size
         self.max_num_blocks_per_req = max_num_blocks_per_req
         self.gpu_memory_utilization = gpu_memory_utilization
